@@ -1,10 +1,10 @@
 extends Node
 
 ## Virtual Mouse (Trackpad-style cursor) Autoload for Android in Pixelorama.
-## - Intercepts raw touch on root.window_input BEFORE embedded subwindows (PopupMenu/FileDialog)
-##   so floating menus never freeze.
-## - Smooth simultaneous Two-Finger Pan + Pinch-to-Zoom directly on Pixelorama's Camera2D.
-## - True Two-Finger Drag (hold either finger still + move the other finger) with no 1-finger tap-drag.
+## - Intercepts touch on root.window_input BEFORE embedded subwindows so menus never freeze.
+## - Auto-discovers Pixelorama's main canvas Camera2D for smooth simultaneous Pan + Pinch Zoom,
+##   with automatic fallback to Middle-Mouse Pan + Wheel Pinch Zoom if no Camera2D is found.
+## - Clean separation between 2-Finger Drag (1 finger still + 1 moving) and 2-Finger Pan/Zoom.
 
 const CURSOR_SVG_PATH := "res://assets/graphics/virtual_cursor.svg"
 const CURSOR_PNG_PATH := "res://assets/graphics/virtual_cursor.png"
@@ -16,9 +16,12 @@ const DOUBLE_TAP_THRESHOLD_MS: int = 380
 const TAP_MOVE_THRESHOLD_PX: float = 20.0
 const DOUBLE_TAP_SLOP_PX: float = 40.0
 
-const BOTH_FINGERS_MOVE_THRESHOLD_PX: float = 8.0
-const DRAG_FINGER_MOVE_THRESHOLD_PX: float = 18.0
+const BOTH_FINGERS_MOVE_THRESHOLD_PX: float = 6.0
+const PINCH_START_DELTA_PX: float = 16.0
+const PINCH_MIN_EACH_FINGER_PX: float = 3.5
+const DRAG_FINGER_MOVE_THRESHOLD_PX: float = 20.0
 const SCROLL_PIXELS_PER_STEP: float = 36.0
+const PINCH_WHEEL_PIXELS_PER_STEP: float = 24.0
 const MIN_PINCH_FINGER_DIST_PX: float = 16.0
 
 ## Set to true if you only want the virtual cursor visible/active on Android devices.
@@ -33,8 +36,12 @@ var virtual_cursor_pos: Vector2 = Vector2.ZERO
 
 var _canvas_layer: CanvasLayer
 var _cursor_rect: TextureRect
+var _toggle_btn: Button
 var _cursor_texture: Texture2D
 var _active: bool = true
+
+# Cached main canvas Camera2D reference
+var _cached_camera: Camera2D
 
 # Embedded subwindow hooks: { Window: { "layer", "cursor", "proxy" } }
 var _window_hooks: Dictionary = {}
@@ -59,15 +66,18 @@ var _secondary_moved: bool = false
 var _is_dragging: bool = false
 var _drag_finger_id: int = -1
 var _is_pan_zoom: bool = false
-var _pan_zoom_on_canvas: bool = false
+var _pan_zoom_mode: String = "" # "camera", "mouse", or "ui_scroll"
+var _is_middle_pressed: bool = false
 var _had_secondary_touch: bool = false
 var _pressed_button_mask: int = 0
 
 # Two-finger pan & pinch state (flushed smoothly once per frame in _process)
+var _two_finger_start_dist: float = 0.0
 var _last_two_finger_dist: float = 0.0
 var _last_midpoint: Vector2 = Vector2.ZERO
 var _pan_zoom_dirty: bool = false
 var _ui_scroll_accum: Vector2 = Vector2.ZERO
+var _pinch_wheel_accum: float = 0.0
 
 # Double-tap state
 var _last_tap_time_ms: int = 0
@@ -151,8 +161,6 @@ func _on_root_window_input(event: InputEvent) -> void:
 func _input(event: InputEvent) -> void:
 	if not _active:
 		return
-	# Consume raw touch events so they never leak to canvas/UI; processing already happened
-	# exactly once inside _on_root_window_input.
 	if event is InputEventScreenTouch or event is InputEventScreenDrag:
 		var viewport := get_viewport()
 		if viewport:
@@ -183,7 +191,7 @@ func _to_screen_delta(viewport_delta: Vector2) -> Vector2:
 func _scan_existing_windows(node: Node) -> void:
 	if node is Window and node != get_tree().root:
 		_attach_to_window.call_deferred(node as Window)
-	for child in node.get_children(true):
+	for child: Node in node.get_children(true):
 		_scan_existing_windows(child)
 
 
@@ -250,12 +258,16 @@ func _on_subwindow_tree_exited(win: Window) -> void:
 	_window_hooks.erase(win)
 
 
-func _has_visible_embedded_window() -> bool:
-	for win_key in _window_hooks.keys():
-		if is_instance_valid(win_key):
-			var win := win_key as Window
-			if win.visible and win.is_embedded():
-				return true
+func _has_blocking_popup() -> bool:
+	for win_key: Variant in _window_hooks.keys():
+		if not is_instance_valid(win_key):
+			continue
+		var win := win_key as Window
+		if not win.visible or not win.is_embedded():
+			continue
+		# Only real menus and dialogs block canvas pan/zoom (ignore hover tooltips).
+		if win is PopupMenu or win is AcceptDialog or win is FileDialog:
+			return true
 	return false
 
 
@@ -288,16 +300,16 @@ func _setup_sensitivity_ui() -> void:
 	container.anchor_right = 1.0
 	container.anchor_top = 0.0
 	container.anchor_bottom = 0.0
-	container.offset_left = -140.0
+	container.offset_left = -148.0
 	container.offset_right = -12.0
 	container.offset_top = 40.0
 	container.offset_bottom = 110.0
 	_canvas_layer.add_child(container)
 
-	var toggle_btn := Button.new()
-	toggle_btn.text = "Mouse: " + str(snappedf(sensitivity, 0.1))
-	toggle_btn.focus_mode = Control.FOCUS_NONE
-	container.add_child(toggle_btn)
+	_toggle_btn = Button.new()
+	_toggle_btn.text = _format_sensitivity_label()
+	_toggle_btn.focus_mode = Control.FOCUS_NONE
+	container.add_child(_toggle_btn)
 
 	var panel := PanelContainer.new()
 	panel.visible = false
@@ -309,17 +321,30 @@ func _setup_sensitivity_ui() -> void:
 	slider.step = 0.1
 	slider.value = sensitivity
 	slider.focus_mode = Control.FOCUS_NONE
-	slider.custom_minimum_size = Vector2(120.0, 26.0)
+	slider.custom_minimum_size = Vector2(128.0, 26.0)
 	panel.add_child(slider)
 
-	toggle_btn.pressed.connect(func() -> void:
+	_toggle_btn.pressed.connect(func() -> void:
 		panel.visible = not panel.visible
 	)
 	slider.value_changed.connect(func(new_val: float) -> void:
 		sensitivity = new_val
-		toggle_btn.text = "Mouse: " + str(snappedf(sensitivity, 0.1))
+		_set_status_badge("")
 		_save_settings()
 	)
+
+
+func _format_sensitivity_label() -> String:
+	return "Mouse: " + str(snappedf(sensitivity, 0.1))
+
+
+func _set_status_badge(status: String) -> void:
+	if not is_instance_valid(_toggle_btn):
+		return
+	if status.is_empty():
+		_toggle_btn.text = _format_sensitivity_label()
+	else:
+		_toggle_btn.text = status
 
 
 func _load_settings() -> void:
@@ -379,14 +404,14 @@ func _update_cursor_visual() -> void:
 		_cursor_rect.visible = true
 
 	var stale_windows: Array = []
-	for win_key in _window_hooks.keys():
+	for win_key: Variant in _window_hooks.keys():
 		if not is_instance_valid(win_key):
 			stale_windows.append(win_key)
 			continue
 		var win := win_key as Window
 		if win.visible and win.is_embedded():
 			_update_mirror_cursor(win)
-	for stale in stale_windows:
+	for stale: Variant in stale_windows:
 		_window_hooks.erase(stale)
 
 
@@ -417,6 +442,7 @@ func _handle_touch_press(finger_id: int, pos: Vector2) -> void:
 		_is_pan_zoom = false
 		_pan_zoom_dirty = false
 		_ui_scroll_accum = Vector2.ZERO
+		_pinch_wheel_accum = 0.0
 	elif _secondary_finger_id == -1 and finger_id != _primary_finger_id:
 		_secondary_finger_id = finger_id
 		_secondary_press_pos = pos
@@ -428,9 +454,11 @@ func _handle_touch_press(finger_id: int, pos: Vector2) -> void:
 		_is_pan_zoom = false
 		_pan_zoom_dirty = false
 		_ui_scroll_accum = Vector2.ZERO
+		_pinch_wheel_accum = 0.0
 
 		_primary_two_finger_origin = _primary_last_pos
-		_last_two_finger_dist = _primary_last_pos.distance_to(_secondary_last_pos)
+		_two_finger_start_dist = _primary_last_pos.distance_to(_secondary_last_pos)
+		_last_two_finger_dist = _two_finger_start_dist
 		_last_midpoint = (_primary_last_pos + _secondary_last_pos) * 0.5
 
 
@@ -445,7 +473,7 @@ func _handle_touch_drag(finger_id: int, pos: Vector2) -> void:
 		):
 			_primary_moved = true
 
-		# Single-finger cursor movement only (no 1-finger tap-drag).
+		# Single-finger pointer movement only.
 		if _secondary_finger_id == -1:
 			if finger_delta != Vector2.ZERO:
 				_move_cursor(finger_delta * sensitivity)
@@ -481,19 +509,24 @@ func _handle_touch_drag(finger_id: int, pos: Vector2) -> void:
 func _evaluate_two_finger_gesture() -> void:
 	var d1 := _primary_last_pos.distance_to(_primary_two_finger_origin)
 	var d2 := _secondary_last_pos.distance_to(_secondary_two_finger_origin)
+	var curr_dist := _primary_last_pos.distance_to(_secondary_last_pos)
+	var dist_change := absf(curr_dist - _two_finger_start_dist)
 
-	# 1. Both fingers moving -> Simultaneous Pan + Pinch-to-Zoom (or UI Scroll if outside canvas).
-	if d1 > BOTH_FINGERS_MOVE_THRESHOLD_PX and d2 > BOTH_FINGERS_MOVE_THRESHOLD_PX:
-		_is_pan_zoom = true
-		_last_midpoint = (_primary_last_pos + _secondary_last_pos) * 0.5
-		_last_two_finger_dist = _primary_last_pos.distance_to(_secondary_last_pos)
-		_pan_zoom_dirty = false
-		_ui_scroll_accum = Vector2.ZERO
-		_pan_zoom_on_canvas = _can_pan_zoom_canvas(_last_midpoint)
+	# 1. Both fingers moving (or clear pinch with both fingers moving slightly) -> Pan + Pinch Zoom.
+	var both_moving := (
+		d1 > BOTH_FINGERS_MOVE_THRESHOLD_PX
+		and d2 > BOTH_FINGERS_MOVE_THRESHOLD_PX
+	)
+	var clear_pinch := (
+		dist_change > PINCH_START_DELTA_PX
+		and d1 > PINCH_MIN_EACH_FINGER_PX
+		and d2 > PINCH_MIN_EACH_FINGER_PX
+	)
+	if both_moving or clear_pinch:
+		_start_pan_zoom()
 		return
 
 	# 2. One finger held still + the other moves -> Left-Click Drag / Continuous Drawing.
-	# Works regardless of whether the first or second finger is the anchor!
 	if d1 > DRAG_FINGER_MOVE_THRESHOLD_PX and d2 <= BOTH_FINGERS_MOVE_THRESHOLD_PX:
 		_start_drag(_primary_finger_id)
 		return
@@ -505,6 +538,7 @@ func _evaluate_two_finger_gesture() -> void:
 func _start_drag(active_drag_finger_id: int) -> void:
 	_is_dragging = true
 	_drag_finger_id = active_drag_finger_id
+	_set_status_badge("Drag")
 	_send_mouse_button(MOUSE_BUTTON_LEFT, true, false)
 
 
@@ -513,26 +547,95 @@ func _end_drag() -> void:
 		_is_dragging = false
 		_drag_finger_id = -1
 		_send_mouse_button(MOUSE_BUTTON_LEFT, false, false)
+		_set_status_badge("")
+
+
+func _start_pan_zoom() -> void:
+	_is_pan_zoom = true
+	_last_midpoint = (_primary_last_pos + _secondary_last_pos) * 0.5
+	_last_two_finger_dist = _primary_last_pos.distance_to(_secondary_last_pos)
+	_pan_zoom_dirty = false
+	_ui_scroll_accum = Vector2.ZERO
+	_pinch_wheel_accum = 0.0
+
+	if _has_blocking_popup():
+		_pan_zoom_mode = "ui_scroll"
+		_set_status_badge("Scroll")
+		return
+
+	var info := _get_canvas_camera_info()
+	if not info.is_empty():
+		var rect: Rect2 = info["rect"]
+		if rect.has_point(_last_midpoint) or rect.has_point(virtual_cursor_pos):
+			_pan_zoom_mode = "camera"
+			_set_status_badge("Pan/Zoom (Cam)")
+		else:
+			_pan_zoom_mode = "ui_scroll"
+			_set_status_badge("Scroll")
+		return
+
+	# Automatic fallback if no Camera2D is found: Middle-Mouse Pan + Wheel Pinch-Zoom.
+	_pan_zoom_mode = "mouse"
+	_set_status_badge("Pan/Zoom (Mouse)")
+	_start_middle_pan()
+
+
+func _end_pan_zoom() -> void:
+	if _is_pan_zoom:
+		_stop_middle_pan()
+		_is_pan_zoom = false
+		_pan_zoom_mode = ""
+		_pan_zoom_dirty = false
+		_ui_scroll_accum = Vector2.ZERO
+		_pinch_wheel_accum = 0.0
+		_set_status_badge("")
+
+
+func _start_middle_pan() -> void:
+	if not _is_middle_pressed:
+		_is_middle_pressed = true
+		_send_mouse_button(MOUSE_BUTTON_MIDDLE, true, false)
+
+
+func _stop_middle_pan() -> void:
+	if _is_middle_pressed:
+		_is_middle_pressed = false
+		_send_mouse_button(MOUSE_BUTTON_MIDDLE, false, false)
 
 
 func _get_canvas_camera_info() -> Dictionary:
 	var global_node := get_node_or_null("/root/Global")
-	if not global_node:
+	var cam: Camera2D = null
+
+	if global_node:
+		var cam_var: Variant = global_node.get("camera")
+		if cam_var is Camera2D:
+			var candidate := cam_var as Camera2D
+			if is_instance_valid(candidate) and candidate.is_inside_tree() and candidate.enabled:
+				cam = candidate
+
+	if cam == null and is_instance_valid(_cached_camera) and _cached_camera.is_inside_tree() and _cached_camera.enabled:
+		cam = _cached_camera
+
+	if cam == null:
+		var root := get_tree().root
+		if root:
+			cam = _find_largest_subviewport_camera(root)
+			_cached_camera = cam
+
+	if cam == null:
 		return {}
-	var cam_var: Variant = global_node.get("camera")
-	if not (cam_var is Camera2D):
-		return {}
-	var cam := cam_var as Camera2D
-	if not is_instance_valid(cam) or not cam.is_inside_tree():
-		return {}
+
 	var cam_vp := cam.get_viewport()
 	if not cam_vp:
 		return {}
+
 	var container_rect := Rect2(Vector2.ZERO, cam_vp.get_visible_rect().size)
 	if cam_vp is SubViewport:
 		var parent_ctrl := cam_vp.get_parent() as Control
 		if parent_ctrl and parent_ctrl.is_visible_in_tree():
 			container_rect = parent_ctrl.get_global_rect()
+
 	return {
 		"global": global_node,
 		"camera": cam,
@@ -541,14 +644,29 @@ func _get_canvas_camera_info() -> Dictionary:
 	}
 
 
-func _can_pan_zoom_canvas(midpoint: Vector2) -> bool:
-	if _has_visible_embedded_window():
-		return false
-	var info := _get_canvas_camera_info()
-	if info.is_empty():
-		return false
-	var rect: Rect2 = info["rect"]
-	return rect.has_point(midpoint) or rect.has_point(virtual_cursor_pos)
+func _find_largest_subviewport_camera(root_node: Node) -> Camera2D:
+	var best_cam: Camera2D = null
+	var best_area: float = -1.0
+	var stack: Array[Node] = [root_node]
+
+	while not stack.is_empty():
+		var current: Node = stack.pop_back()
+		if current is Camera2D:
+			var candidate := current as Camera2D
+			if candidate.enabled and candidate.is_current():
+				var vp := candidate.get_viewport()
+				if vp is SubViewport:
+					var parent_ctrl := vp.get_parent() as Control
+					if parent_ctrl and parent_ctrl.is_visible_in_tree():
+						var r := parent_ctrl.get_global_rect()
+						var area := r.size.x * r.size.y
+						if area > best_area:
+							best_area = area
+							best_cam = candidate
+		for child: Node in current.get_children():
+			stack.append(child)
+
+	return best_cam
 
 
 func _flush_pan_zoom() -> void:
@@ -559,11 +677,27 @@ func _flush_pan_zoom() -> void:
 	_last_midpoint = curr_midpoint
 	_last_two_finger_dist = curr_dist
 
-	if not _pan_zoom_on_canvas:
+	if _pan_zoom_mode == "ui_scroll":
 		_ui_scroll_accum += (curr_midpoint - prev_midpoint)
 		_emit_ui_scroll_events()
 		return
 
+	if _pan_zoom_mode == "mouse":
+		var pan_delta := curr_midpoint - prev_midpoint
+		if pan_delta != Vector2.ZERO:
+			_start_middle_pan()
+			_send_mouse_motion(pan_delta)
+		if prev_dist > MIN_PINCH_FINGER_DIST_PX and curr_dist > MIN_PINCH_FINGER_DIST_PX:
+			_pinch_wheel_accum += (curr_dist - prev_dist)
+			while _pinch_wheel_accum >= PINCH_WHEEL_PIXELS_PER_STEP:
+				_send_zoom_wheel_over_pan(MOUSE_BUTTON_WHEEL_UP)
+				_pinch_wheel_accum -= PINCH_WHEEL_PIXELS_PER_STEP
+			while _pinch_wheel_accum <= -PINCH_WHEEL_PIXELS_PER_STEP:
+				_send_zoom_wheel_over_pan(MOUSE_BUTTON_WHEEL_DOWN)
+				_pinch_wheel_accum += PINCH_WHEEL_PIXELS_PER_STEP
+		return
+
+	# Mode "camera": Direct focal-point-locked simultaneous Pan + Pinch-to-Zoom on Camera2D.
 	var info := _get_canvas_camera_info()
 	if info.is_empty():
 		return
@@ -594,49 +728,50 @@ func _flush_pan_zoom() -> void:
 	if prev_dist > MIN_PINCH_FINGER_DIST_PX and curr_dist > MIN_PINCH_FINGER_DIST_PX:
 		ratio = clampf(curr_dist / prev_dist, 0.75, 1.33)
 
-	var min_zoom := 0.05
-	var max_zoom := 500.0
-	var z_out: Variant = cam.get("zoom_out_max")
-	if z_out is Vector2 and z_out.x > 0.0:
-		min_zoom = z_out.x
-	elif (z_out is float or z_out is int) and float(z_out) > 0.0:
-		min_zoom = float(z_out)
-	var z_in: Variant = cam.get("zoom_in_max")
-	if z_in is Vector2 and z_in.x > min_zoom:
-		max_zoom = z_in.x
-	elif (z_in is float or z_in is int) and float(z_in) > min_zoom:
-		max_zoom = float(z_in)
-
-	var new_zoom_scalar := clampf(old_zoom.x * ratio, min_zoom, max_zoom)
+	var new_zoom_scalar := clampf(old_zoom.x * ratio, 0.05, 500.0)
 	var new_zoom := Vector2(new_zoom_scalar, new_zoom_scalar)
 
-	# Focal-point locked simultaneous Pan + Zoom (zero drift, zero stutter).
 	var rot := cam.rotation
 	var new_offset := cam.offset + (p_old.rotated(rot) / old_zoom) - (p_new.rotated(rot) / new_zoom)
 
 	cam.zoom = new_zoom
 	cam.offset = new_offset
 
-	_emit_signal_if_zero_args(cam, &"zoom_changed")
-	_emit_signal_if_zero_args(cam, &"offset_changed")
+	_emit_signal_smart(cam, &"zoom_changed", new_zoom)
+	_emit_signal_smart(cam, &"offset_changed", new_offset)
 	if cam.has_method(&"update_transparent_checker"):
 		cam.call(&"update_transparent_checker")
 
-	var h_ruler_var: Variant = global_node.get("horizontal_ruler")
-	if h_ruler_var is CanvasItem and is_instance_valid(h_ruler_var):
-		(h_ruler_var as CanvasItem).queue_redraw()
-	var v_ruler_var: Variant = global_node.get("vertical_ruler")
-	if v_ruler_var is CanvasItem and is_instance_valid(v_ruler_var):
-		(v_ruler_var as CanvasItem).queue_redraw()
+	if global_node:
+		var h_ruler_var: Variant = global_node.get("horizontal_ruler")
+		if h_ruler_var is CanvasItem and is_instance_valid(h_ruler_var):
+			(h_ruler_var as CanvasItem).queue_redraw()
+		var v_ruler_var: Variant = global_node.get("vertical_ruler")
+		if v_ruler_var is CanvasItem and is_instance_valid(v_ruler_var):
+			(v_ruler_var as CanvasItem).queue_redraw()
 
 
-func _emit_signal_if_zero_args(obj: Object, sig_name: StringName) -> void:
+func _send_zoom_wheel_over_pan(button_index: MouseButton) -> void:
+	var was_panning := _is_middle_pressed
+	if was_panning:
+		_stop_middle_pan()
+	_send_wheel_step(button_index)
+	if was_panning:
+		_start_middle_pan()
+
+
+func _emit_signal_smart(obj: Object, sig_name: StringName, vec_arg: Vector2) -> void:
 	if not obj.has_signal(sig_name):
 		return
 	for sig_info: Dictionary in obj.get_signal_list():
 		if sig_info["name"] == sig_name:
-			if (sig_info["args"] as Array).is_empty():
+			var args: Array = sig_info["args"]
+			if args.is_empty():
 				obj.emit_signal(sig_name)
+			elif args.size() == 1:
+				var first_arg: Dictionary = args[0]
+				if int(first_arg.get("type", TYPE_NIL)) == TYPE_VECTOR2:
+					obj.emit_signal(sig_name, vec_arg)
 			return
 
 
@@ -662,8 +797,7 @@ func _handle_touch_release(finger_id: int, pos: Vector2) -> void:
 		if _is_dragging:
 			_end_drag()
 		elif _is_pan_zoom:
-			_is_pan_zoom = false
-			_pan_zoom_dirty = false
+			_end_pan_zoom()
 		elif not _had_secondary_touch and _secondary_finger_id == -1:
 			var elapsed_ms := now_ms - _primary_press_time_ms
 			var total_dist := pos.distance_to(_primary_press_pos)
@@ -692,8 +826,7 @@ func _handle_touch_release(finger_id: int, pos: Vector2) -> void:
 		if _is_dragging:
 			_end_drag()
 		elif _is_pan_zoom:
-			_is_pan_zoom = false
-			_pan_zoom_dirty = false
+			_end_pan_zoom()
 		else:
 			var sec_elapsed_ms := now_ms - _secondary_press_time_ms
 			var sec_dist := pos.distance_to(_secondary_press_pos)
@@ -728,9 +861,7 @@ func _perform_left_tap(now_ms: int, tap_pos: Vector2) -> void:
 
 func _reset_all_touch_state() -> void:
 	_end_drag()
-	_is_pan_zoom = false
-	_pan_zoom_dirty = false
-	_ui_scroll_accum = Vector2.ZERO
+	_end_pan_zoom()
 	_primary_finger_id = -1
 	_secondary_finger_id = -1
 	_primary_moved = false

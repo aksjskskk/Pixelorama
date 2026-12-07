@@ -2,11 +2,9 @@ extends Node
 
 ## Virtual Mouse (Trackpad-style cursor) Autoload for Android in Pixelorama.
 ## - Hooks root.window_input BEFORE embedded subwindows so Main Menu & FileDialog never freeze.
-## - Broad Camera2D / CanvasCamera discovery for smooth 60fps focal-point-locked Pan + Pinch Zoom,
-##   with a continuous MagnifyGesture + Middle-Mouse fallback (no choppy wheel clicks).
-## - 110ms disambiguation window before locking 2-Finger Drag so Pan/Zoom never requires
-##   landing both fingers at the exact same millisecond.
-## - Compact sensitivity button tucked cleanly in the top bar between "Current Frame" and "Alt".
+## - Instant 2-Finger Pan + Pinch Zoom activation with configurable Cam speed slider.
+## - Motion-triggered grace window before locking 2-Finger Drag so pausing with 2 fingers
+##   before panning/zooming never misfires into drawing.
 
 const CURSOR_SVG_PATH := "res://assets/graphics/virtual_cursor.svg"
 const CURSOR_PNG_PATH := "res://assets/graphics/virtual_cursor.png"
@@ -18,16 +16,16 @@ const DOUBLE_TAP_THRESHOLD_MS: int = 380
 const TAP_MOVE_THRESHOLD_PX: float = 20.0
 const DOUBLE_TAP_SLOP_PX: float = 40.0
 
-# Gesture disambiguation tuning
-const DRAG_LOCK_DELAY_MS: int = 110
-const BOTH_FINGERS_MOVE_THRESHOLD_PX: float = 5.0
-const PINCH_START_DELTA_PX: float = 14.0
-const PINCH_MIN_EACH_FINGER_PX: float = 3.0
-const DRAG_FINGER_MOVE_THRESHOLD_PX: float = 18.0
-const ANCHOR_STILL_THRESHOLD_PX: float = 10.0
+# Gesture disambiguation tuning (viewport coordinates)
+const DRAG_LOCK_DELAY_MS: int = 75
+const BOTH_FINGERS_MOVE_THRESHOLD_PX: float = 2.5
+const PINCH_START_DELTA_PX: float = 6.0
+const PINCH_MIN_EACH_FINGER_PX: float = 1.5
+const DRAG_FINGER_MOVE_THRESHOLD_PX: float = 12.0
+const ANCHOR_STILL_THRESHOLD_PX: float = 6.0
 
 const SCROLL_PIXELS_PER_STEP: float = 36.0
-const MIN_PINCH_FINGER_DIST_PX: float = 16.0
+const MIN_PINCH_FINGER_DIST_PX: float = 14.0
 const MIN_ZOOM_RATIO_DEADZONE: float = 0.002
 
 ## Set to true if you only want the virtual cursor visible/active on Android devices.
@@ -35,6 +33,8 @@ const ANDROID_ONLY := false
 
 ## Multiplier applied to finger drag delta when moving the virtual cursor.
 var sensitivity: float = 1.5
+## Multiplier applied to 2-finger camera pan and pinch-zoom speed.
+var cam_speed: float = 1.6
 ## Optional offset from the cursor texture's top-left corner to its active tip.
 var cursor_hotspot: Vector2 = Vector2.ZERO
 ## Current virtual cursor position in root viewport coordinates.
@@ -76,7 +76,7 @@ var _pan_zoom_mode: String = "" # "camera", "gesture", or "ui_scroll"
 var _is_middle_pressed: bool = false
 var _had_secondary_touch: bool = false
 var _pressed_button_mask: int = 0
-var _two_finger_start_time_ms: int = 0
+var _two_finger_first_move_time_ms: int = 0
 
 # Two-finger pan & pinch state (flushed smoothly once per frame in _process)
 var _two_finger_start_dist: float = 0.0
@@ -130,7 +130,6 @@ func _process(_delta: float) -> void:
 		return
 	if _primary_finger_id != -1 and _secondary_finger_id != -1:
 		if not _is_dragging and not _is_pan_zoom:
-			# Re-evaluate once the 110ms drag grace window expires even if no new drag event fired yet.
 			_evaluate_two_finger_gesture()
 		if _is_pan_zoom and _pan_zoom_dirty:
 			_pan_zoom_dirty = false
@@ -329,21 +328,50 @@ func _setup_sensitivity_ui() -> void:
 	panel.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	container.add_child(panel)
 
-	var slider := HSlider.new()
-	slider.min_value = 0.5
-	slider.max_value = 4.0
-	slider.step = 0.1
-	slider.value = sensitivity
-	slider.focus_mode = Control.FOCUS_NONE
-	slider.custom_minimum_size = Vector2(128.0, 24.0)
-	panel.add_child(slider)
+	var sliders_box := VBoxContainer.new()
+	sliders_box.add_theme_constant_override(&"separation", 4)
+	panel.add_child(sliders_box)
+
+	var mouse_label := Label.new()
+	mouse_label.text = "Mouse: " + str(snappedf(sensitivity, 0.1))
+	mouse_label.add_theme_font_size_override(&"font_size", 11)
+	sliders_box.add_child(mouse_label)
+
+	var mouse_slider := HSlider.new()
+	mouse_slider.min_value = 0.5
+	mouse_slider.max_value = 4.0
+	mouse_slider.step = 0.1
+	mouse_slider.value = sensitivity
+	mouse_slider.focus_mode = Control.FOCUS_NONE
+	mouse_slider.custom_minimum_size = Vector2(132.0, 22.0)
+	sliders_box.add_child(mouse_slider)
+
+	var cam_label := Label.new()
+	cam_label.text = "Cam: " + str(snappedf(cam_speed, 0.1))
+	cam_label.add_theme_font_size_override(&"font_size", 11)
+	sliders_box.add_child(cam_label)
+
+	var cam_slider := HSlider.new()
+	cam_slider.min_value = 0.8
+	cam_slider.max_value = 3.0
+	cam_slider.step = 0.1
+	cam_slider.value = cam_speed
+	cam_slider.focus_mode = Control.FOCUS_NONE
+	cam_slider.custom_minimum_size = Vector2(132.0, 22.0)
+	sliders_box.add_child(cam_slider)
 
 	_toggle_btn.pressed.connect(func() -> void:
 		panel.visible = not panel.visible
 	)
-	slider.value_changed.connect(func(new_val: float) -> void:
+	mouse_slider.value_changed.connect(func(new_val: float) -> void:
 		sensitivity = new_val
+		mouse_label.text = "Mouse: " + str(snappedf(sensitivity, 0.1))
 		_set_status_badge("")
+		_save_settings()
+	)
+	cam_slider.value_changed.connect(func(new_val: float) -> void:
+		cam_speed = new_val
+		cam_label.text = "Cam: " + str(snappedf(cam_speed, 0.1))
 		_save_settings()
 	)
 
@@ -366,11 +394,14 @@ func _load_settings() -> void:
 	if config.load(CONFIG_PATH) == OK:
 		var saved_val: float = float(config.get_value("virtual_mouse", "sensitivity", 1.5))
 		sensitivity = clampf(saved_val, 0.5, 4.0)
+		var saved_cam: float = float(config.get_value("virtual_mouse", "cam_speed", 1.6))
+		cam_speed = clampf(saved_cam, 0.8, 3.0)
 
 
 func _save_settings() -> void:
 	var config := ConfigFile.new()
 	config.set_value("virtual_mouse", "sensitivity", sensitivity)
+	config.set_value("virtual_mouse", "cam_speed", cam_speed)
 	config.save(CONFIG_PATH)
 
 
@@ -456,6 +487,7 @@ func _handle_touch_press(finger_id: int, pos: Vector2) -> void:
 		_is_pan_zoom = false
 		_pan_zoom_dirty = false
 		_ui_scroll_accum = Vector2.ZERO
+		_two_finger_first_move_time_ms = 0
 	elif _secondary_finger_id == -1 and finger_id != _primary_finger_id:
 		_secondary_finger_id = finger_id
 		_secondary_press_pos = pos
@@ -467,7 +499,7 @@ func _handle_touch_press(finger_id: int, pos: Vector2) -> void:
 		_is_pan_zoom = false
 		_pan_zoom_dirty = false
 		_ui_scroll_accum = Vector2.ZERO
-		_two_finger_start_time_ms = now_ms
+		_two_finger_first_move_time_ms = 0
 
 		_primary_two_finger_origin = _primary_last_pos
 		_two_finger_start_dist = _primary_last_pos.distance_to(_secondary_last_pos)
@@ -525,7 +557,7 @@ func _evaluate_two_finger_gesture() -> void:
 	var curr_dist := _primary_last_pos.distance_to(_secondary_last_pos)
 	var dist_change := absf(curr_dist - _two_finger_start_dist)
 
-	# 1. Both fingers moving (or clear pinch) -> IMMEDIATE Pan + Pinch Zoom (0ms delay).
+	# 1. Both fingers moving (even slightly) or clear pinch -> INSTANT Pan + Pinch Zoom (0ms delay).
 	var both_moving := (
 		d1 > BOTH_FINGERS_MOVE_THRESHOLD_PX
 		and d2 > BOTH_FINGERS_MOVE_THRESHOLD_PX
@@ -539,10 +571,15 @@ func _evaluate_two_finger_gesture() -> void:
 		_start_pan_zoom()
 		return
 
-	# 2. Wait briefly (110ms) before locking Left-Click Drag so staggered 2-finger Pan/Zoom
-	#    never accidentally triggers drawing when the first finger moves slightly earlier.
-	var elapsed_ms := Time.get_ticks_msec() - _two_finger_start_time_ms
-	if elapsed_ms < DRAG_LOCK_DELAY_MS:
+	# 2. Start the short grace timer only once a finger actually begins moving,
+	#    so pausing with 2 fingers on screen never falsely triggers Drag on the first move event.
+	if d1 > BOTH_FINGERS_MOVE_THRESHOLD_PX or d2 > BOTH_FINGERS_MOVE_THRESHOLD_PX:
+		if _two_finger_first_move_time_ms == 0:
+			_two_finger_first_move_time_ms = Time.get_ticks_msec()
+
+	if _two_finger_first_move_time_ms == 0:
+		return
+	if (Time.get_ticks_msec() - _two_finger_first_move_time_ms) < DRAG_LOCK_DELAY_MS:
 		return
 
 	# 3. One finger held firmly still + the other moving -> Left-Click Drag / Drawing.
@@ -571,14 +608,16 @@ func _end_drag() -> void:
 
 func _start_pan_zoom() -> void:
 	_is_pan_zoom = true
-	_last_midpoint = (_primary_last_pos + _secondary_last_pos) * 0.5
-	_last_two_finger_dist = _primary_last_pos.distance_to(_secondary_last_pos)
+	# Start from the exact touch origin and flush immediately so zero initial movement is lost.
+	_last_midpoint = (_primary_two_finger_origin + _secondary_two_finger_origin) * 0.5
+	_last_two_finger_dist = _two_finger_start_dist
 	_pan_zoom_dirty = false
 	_ui_scroll_accum = Vector2.ZERO
 
 	if _has_blocking_popup():
 		_pan_zoom_mode = "ui_scroll"
 		_set_status_badge("Scr")
+		_flush_pan_zoom()
 		return
 
 	var info := _get_canvas_camera_info()
@@ -590,12 +629,13 @@ func _start_pan_zoom() -> void:
 		else:
 			_pan_zoom_mode = "ui_scroll"
 			_set_status_badge("Scr")
+		_flush_pan_zoom()
 		return
 
-	# Smooth fallback: continuous Middle-Mouse Pan + continuous MagnifyGesture Zoom (no wheel steps).
 	_pan_zoom_mode = "gesture"
 	_set_status_badge("P/Z")
 	_start_middle_pan_at(_last_midpoint)
+	_flush_pan_zoom()
 
 
 func _end_pan_zoom() -> void:
@@ -607,7 +647,6 @@ func _end_pan_zoom() -> void:
 		_pan_zoom_dirty = false
 		_ui_scroll_accum = Vector2.ZERO
 		if used_gesture_mode:
-			# Restore logical mouse pointer to the visual virtual cursor location.
 			_send_mouse_motion_at(virtual_cursor_pos, Vector2.ZERO)
 		_set_status_badge("")
 
@@ -711,7 +750,6 @@ func _find_best_canvas_camera(root_node: Node) -> Node:
 				var r := _get_viewport_display_rect(vp)
 				var area := r.size.x * r.size.y
 				if area > 0.0:
-					# Prefer SubViewport cameras (main canvas) over root cameras if both exist.
 					var score := area + (100000000.0 if vp is SubViewport else 0.0)
 					if score > best_score:
 						best_score = score
@@ -737,18 +775,19 @@ func _flush_pan_zoom() -> void:
 		return
 
 	if _pan_zoom_mode == "gesture":
-		var pan_delta := curr_midpoint - prev_midpoint
+		var pan_delta := (curr_midpoint - prev_midpoint) * cam_speed
 		if pan_delta.length_squared() > 0.01:
 			_start_middle_pan_at(curr_midpoint)
 			_send_mouse_motion_at(curr_midpoint, pan_delta)
 
 		if prev_dist > MIN_PINCH_FINGER_DIST_PX and curr_dist > MIN_PINCH_FINGER_DIST_PX:
-			var ratio := clampf(curr_dist / prev_dist, 0.80, 1.25)
+			var zoom_exp := 1.0 + (cam_speed - 1.0) * 0.8
+			var ratio := clampf(pow(curr_dist / prev_dist, zoom_exp), 0.70, 1.45)
 			if absf(ratio - 1.0) > MIN_ZOOM_RATIO_DEADZONE:
 				_send_magnify_gesture_at(curr_midpoint, ratio)
 		return
 
-	# Mode "camera": Direct focal-point-locked simultaneous Pan + Pinch-to-Zoom (60fps, zero drift).
+	# Mode "camera": Direct focal-point-locked simultaneous Pan + Pinch-to-Zoom with cam_speed boost.
 	var info := _get_canvas_camera_info()
 	if info.is_empty():
 		return
@@ -782,7 +821,8 @@ func _flush_pan_zoom() -> void:
 
 	var ratio := 1.0
 	if prev_dist > MIN_PINCH_FINGER_DIST_PX and curr_dist > MIN_PINCH_FINGER_DIST_PX:
-		ratio = clampf(curr_dist / prev_dist, 0.75, 1.33)
+		var zoom_exp := 1.0 + (cam_speed - 1.0) * 0.8
+		ratio = clampf(pow(curr_dist / prev_dist, zoom_exp), 0.65, 1.55)
 
 	var min_zoom := 0.05
 	var max_zoom := 500.0
@@ -803,7 +843,11 @@ func _flush_pan_zoom() -> void:
 	var rot := 0.0
 	if cam is Node2D:
 		rot = (cam as Node2D).rotation
-	var new_offset := old_offset + (p_old.rotated(rot) / old_zoom) - (p_new.rotated(rot) / new_zoom)
+
+	# Separate amplified pan from focal-point-locked zoom so zooming stays anchored to the midpoint.
+	var pan_offset := -((p_new - p_old).rotated(rot) / old_zoom) * cam_speed
+	var zoom_offset := (p_new.rotated(rot) / old_zoom) - (p_new.rotated(rot) / new_zoom)
+	var new_offset := old_offset + pan_offset + zoom_offset
 
 	cam.set("zoom", new_zoom)
 	cam.set("offset", new_offset)
@@ -883,6 +927,7 @@ func _handle_touch_release(finger_id: int, pos: Vector2) -> void:
 			_primary_finger_id = -1
 			_primary_moved = false
 			_had_secondary_touch = false
+		_two_finger_first_move_time_ms = 0
 
 	elif finger_id == _secondary_finger_id:
 		if _is_dragging:
@@ -903,6 +948,7 @@ func _handle_touch_release(finger_id: int, pos: Vector2) -> void:
 		_secondary_finger_id = -1
 		_secondary_moved = false
 		_primary_moved = true
+		_two_finger_first_move_time_ms = 0
 
 
 func _perform_left_tap(now_ms: int, tap_pos: Vector2) -> void:
@@ -929,6 +975,7 @@ func _reset_all_touch_state() -> void:
 	_primary_moved = false
 	_secondary_moved = false
 	_had_secondary_touch = false
+	_two_finger_first_move_time_ms = 0
 
 
 func _move_cursor(scaled_delta: Vector2) -> void:
